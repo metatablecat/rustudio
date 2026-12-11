@@ -259,8 +259,8 @@ impl CommandBarPlugin {
         self.save();
 
         // if the command starts with '=', wrap it with a print
-        if cmd.starts_with("=") {
-            cmd = String::from("print(") + &cmd[1..] + ")";
+        if let Some(expr) = cmd.strip_prefix("=") {
+            cmd = format!("print({expr})");
         }
 
         Some(NativePluginRequest::RunLuau { code: cmd })
