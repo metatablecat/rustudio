@@ -677,27 +677,48 @@ pub fn stream_quota(allowance_delta: i32, max_radius: i16) -> Vec<u8> {
 
 /// Encode a `0x06 PingBackItem` replying to a server `0x05 PingItem`.
 ///
-/// Per Studio 0.748 (`DeserializedPingItem`), `PingBackItem` sets `flags & 1`
-/// (carrying 6×`u32` stats and bypassing the server-only `!(flags & 1)` branch),
-/// echoes `ts`, `t2`, and `mode`, and includes the optional `f32` when
-/// `flags & 0x10` was set on the incoming ping.
+/// Matches Studio 0.748 `PingBackItem::write` (`0x14617c8b0`): `flags = 0x01`
+/// (never sets `0x10`), echoes `ts`, `t2`, and `mode`, and carries the 6×`u32`
+/// stats + 2×`u32` tail (49 bytes total).
 pub fn ping_back(ping: &crate::replicator::PingData) -> Vec<u8> {
-    let has_extra_float = ping.extra_float.is_some();
-    let flags = 0x01u8 | if has_extra_float { 0x10 } else { 0x00 };
-    let mut out = Vec::with_capacity(if has_extra_float { 53 } else { 49 });
+    let mut out = Vec::with_capacity(49);
     out.push(0x83);
     out.push(0x06);
-    out.push(flags);
+    out.push(0x01);
     out.extend_from_slice(&ping.ts.to_le_bytes());
     out.extend_from_slice(&ping.t2.to_le_bytes());
     out.extend_from_slice(&[0u8; 24]); // 6 × u32 LE stats (flags & 1)
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.push(ping.mode.min(1));
-    if let Some(extra) = ping.extra_float {
-        out.extend_from_slice(&extra.to_le_bytes());
-    }
     out.push(0); // End of item list.
+    out
+}
+
+/// Encode a `0x83 0x04` `MarkerItem` replying to a server `0x84`
+/// (`ID_REQUEST_MARKER`) packet.
+///
+/// Matches Studio 0.748 (`Replicator::processPacket` @ `0x145f97a32`,
+/// `MarkerItem::write` @ `0x14617c6e0`, `ServerReplicator` @ `0x146089cbd`),
+/// completing the server-side peer join marker (`ISR::markPeerJoinComplete`).
+pub fn marker(id: u32) -> [u8; 7] {
+    let b = id.to_le_bytes();
+    [0x83, 0x04, b[0], b[1], b[2], b[3], 0x00]
+}
+
+/// Encode a `0xa5 0x07` LargeReplicator frame ACK replying to a server
+/// `0xa5 0x06 <channel_id> <varint frame_id>` FrameEnd message.
+///
+/// Matches Studio 0.748 (`LargeReplicatorReceiver::sendAck` @ `0x144df1c70` /
+/// `LargeReplicatorSender::receiveAck` @ `0x144dc2390`): `channel_id` is
+/// `0x01` (lane 1) or `0x0c` (lane 12), `frame_id` is unsigned LEB128, and
+/// the packet is sent on `CH_REPLICATION` lane `12` (`0x0c`).
+pub fn large_replicator_ack(channel_id: u8, frame_id: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    out.push(crate::replicator::packet_id::SOLID_MESH);
+    out.push(0x07);
+    out.push(channel_id);
+    put_varint(&mut out, u64::from(frame_id));
     out
 }
 
@@ -2068,10 +2089,10 @@ mod tests {
             extra_float: Some(0.0),
         };
         let frame = ping_back(&ping);
-        assert_eq!(frame.len(), 53);
+        assert_eq!(frame.len(), 49);
         assert_eq!(frame[0], 0x83);
         assert_eq!(frame[1], 0x06);
-        assert_eq!(frame[2], 0x11);
+        assert_eq!(frame[2], 0x01);
         assert_eq!(&frame[3..11], &0x0005_22eeu64.to_le_bytes());
         assert_eq!(&frame[11..15], &0x0005_22eeu32.to_le_bytes());
         assert_eq!(*frame.last().unwrap(), 0x00);
@@ -2085,19 +2106,24 @@ mod tests {
         ));
         // Must never be mistaken for an incoming 0x05 PingItem (prevents echo loops).
         assert!(crate::replicator::decode_ping_packet(&frame, true).is_none());
+    }
 
-        // Without extra_float: flags = 0x01, total 49 bytes.
-        let ping_no_f = crate::replicator::PingData { extra_float: None, ..ping };
-        let frame_no_f = ping_back(&ping_no_f);
-        assert_eq!(frame_no_f.len(), 49);
-        assert_eq!(frame_no_f[2], 0x01);
-        let mut dec2 = Decoder::new();
-        let ops2 = dec2.decode_frame(frame_no_f[0], &frame_no_f[1..]);
-        assert!(dec2.errors.is_empty(), "{:?}", dec2.errors);
-        assert!(matches!(
-            ops2.as_slice(),
-            [RepOp::Unhandled { kind: crate::replicator::ItemKind::Ping }]
-        ));
+    #[test]
+    fn marker_and_large_replicator_ack_match_studio_0748_wire_format() {
+        // 0x84 [01 00 00 00] -> MarkerItem [83 04 01 00 00 00 00]
+        let m = marker(1);
+        assert_eq!(m, [0x83, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00]);
+        let mut dec = Decoder::new();
+        let ops = dec.decode_frame(m[0], &m[1..]);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        assert!(ops.is_empty());
+
+        // LargeReplicator ACK for channel 0x01 frame 0x394 (varint: 94 07)
+        assert_eq!(large_replicator_ack(0x01, 0x394), vec![0xa5, 0x07, 0x01, 0x94, 0x07]);
+        // LargeReplicator ACK for channel 0x0c frame 0 (varint: 00)
+        assert_eq!(large_replicator_ack(0x0c, 0), vec![0xa5, 0x07, 0x0c, 0x00]);
+        // Larger frame id (> 14 bits)
+        assert_eq!(large_replicator_ack(0x01, 72_000), vec![0xa5, 0x07, 0x01, 0xc0, 0xb2, 0x04]);
     }
 
     #[test]
